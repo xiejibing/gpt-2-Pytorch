@@ -221,7 +221,8 @@ Neutral 在 Closed 中不清零已有失败计数，在 Open 中也不会直接�
 | `num_waiting_uncached_tokens` | 排队请求尚需 prefill 的 uncached token |
 | `num_total_tokens` | 已使用 KV 加排队请求 token 的统计 |
 | `max_running_requests` | scheduler 的运行请求容量 |
-| 累计 prefill token、busy time | 用于估计 prefill 处理能力等 |
+| `total_prefill_uncached_tokens` | 累计已处理的 uncached prefill token |
+| `total_prefill_busy_us` | 累计 prefill 有效忙碌时间，单位微秒 |
 
 发布是 opt-in，需要配置 `--load-publish-endpoint`，并满足该版本 KV publisher 等相关配置条件；不是所有引擎默认都会发布。
 
@@ -253,6 +254,124 @@ router 负载新鲜度窗口当前为 5 秒；要求的 rank 缺失或过期时�
 | Balanced 的 A/B 比较 | 一方指标未知时，保留 A |
 
 源码：[load_publisher.py](../python/sglang/srt/managers/scheduler_components/load_publisher.py)、[scheduler.py](../python/sglang/srt/managers/scheduler.py)、[engine_reported_load.rs](src/state/load_monitor/engine_reported_load.rs)。
+
+### 5.5 Waiting uncached tokens 是谁算的
+
+**由引擎统计或估算，再通过 LoadStat 上报**，字段全名为 `num_waiting_uncached_tokens`。它是现有队列尚需执行的 prefill 工作量，不是排队请求的全部输入长度。
+
+引擎在 `get_num_waiting_uncached_tokens()` 中分情况处理：
+
+| 队列状态 | 计算方式 |
+| --- | --- |
+| 已做 prefix match | `max(0, 请求长度 − 已匹配前缀)`，并扣除相应可从存储恢复的区间 |
+| 尚未做 prefix match | 用近期缓存命中率估算：`int(请求长度 × (1 − 命中率))` |
+| 存在 chunked prefill 请求 | 额外加上 `max(0, 请求长度 − 已处理前缀长度)` |
+| decode-only 引擎 | 该函数返回 0 |
+
+例如，队列里两个请求都已完成前缀匹配，且没有额外存储命中：
+
+```text
+请求 R1：输入 8,000，匹配前缀 6,000 → 待计算 2,000
+请求 R2：输入 4,000，匹配前缀 1,000 → 待计算 3,000
+合计 waiting_uncached_tokens = 5,000
+```
+
+若尚未做匹配、近期命中率为 75%，则这两个请求的估计工作量是 `(8,000 + 4,000) × 25% = 3,000` token，而不一定是真实的 5,000。
+
+不要和 balanced 中的另一项混淆：
+
+- `pending_prefill_tokens(engine)`：来自引擎上报，描述**已在排队的请求**。
+- `uncached_tokens(engine)`：router 根据前缀信号估算，描述**本次待路由请求**放到该引擎后的新增工作量。
+
+源码：[load_inquirer.py](../python/sglang/srt/managers/scheduler_components/load_inquirer.py)。
+
+### 5.6 Total prefill busy time 怎么算
+
+`total_prefill_busy_us` 是每个 scheduler 的累计计数，初始为 0。符合统计条件的 prefill step 处理完成后，在 `_record_step_counters()` 中累加：
+
+```text
+step_us = int((结束时间 − 修正后的开始时间 − 暂停时间) × 1,000,000)
+
+total_prefill_busy_us += step_us
+total_prefill_uncached_tokens += batch.extend_num_tokens
+```
+
+只统计代码判定为 `is_extend_without_speculative()` 的 prefill step；纯健康检查 batch 和非正计时间隔会跳过。对应 token 与 busy time 在同一条件下更新。
+
+**时间边界不是 CUDA event：**
+
+- `batch.launch_ts`：scheduler 准备发起 forward 时，用 `time.monotonic()` 记录。
+- `end_ts`：该 batch 的结果处理及部分收尾完成后，进入计数逻辑时记录。
+- 暂停时间：从计时间隔中扣除显式 pause 窗口的重叠部分。
+
+为避免 overlap 执行重复计时，开始时间还要结合上一次 prefill 的结束时间修正：
+
+| 情况 | 本步计时起点 |
+| --- | --- |
+| 尚无上一次 prefill 结束时间 | 本步 launch 时间 |
+| 连续 prefill：迭代相邻、无 idle gap、前一步同为 prefill | 上一次 prefill 结束时间 |
+| 非连续 prefill：中间有 idle、decode 等 | `max(本步 launch 时间, 上一次 prefill 结束时间)` |
+
+例如连续两个 prefill batch 有重叠：
+
+```text
+P1：launch 0ms  ───────── 结果处理结束 100ms
+P2：     launch 60ms ─────────── 结果处理结束 160ms
+
+不能直接相加：100ms + 100ms = 200ms，重叠区间被算了两次
+实际累加：  (100 − 0) + (160 − 100) = 160ms
+```
+
+若之后空闲，下一步到 1,000ms 才 launch、1,100ms 处理结束，则这一新步骤只计约 100ms，不把中间空闲算进去。连续 prefill 使用完成边界，也会包含其间的调度等开销。
+
+因此这是 **scheduler 视角的 prefill 有效忙碌时长估计**，不是纯 GPU kernel 时间之和，也不是引擎启动至今的墙钟时间。
+
+源码：[scheduler.py](../python/sglang/srt/managers/scheduler.py)、[pause_state.py](../python/sglang/srt/managers/scheduler_components/pause_state.py)。
+
+### 5.7 Estimated prefill queue time 怎么算
+
+**`estimated_prefill_queue_ms` 由 router 计算，不是引擎直接算好上报。** 数据流是：
+
+```text
+引擎统计队列工作量、累计处理 token、累计 prefill busy time
+  → LoadStat
+  → router 对相邻两次上报的累计值做差
+  → 估计处理速度
+  → 用当前积压工作量除以速度
+```
+
+单个 rank 的公式：
+
+```text
+Δtokens  = 本次 total_prefill_uncached_tokens − 上次值
+Δbusy_us = 本次 total_prefill_busy_us − 上次值
+
+prefill_tokens_per_s = Δtokens / Δbusy_us × 1,000,000
+
+estimated_prefill_queue_ms
+    = num_waiting_uncached_tokens / prefill_tokens_per_s × 1,000
+```
+
+分母是 **prefill 忙碌时间增量**，而不是两次上报之间的墙钟间隔；否则一次长空闲就会把估计计算速度拉低。
+
+例如相邻两次上报间新增处理 12,000 token、prefill 忙碌 2 秒：
+
+```text
+估计速度 = 12,000 / 2 = 6,000 token/s
+当前排队 = 4,000 uncached token
+预计处理现有队列的时间 = 4,000 / 6,000 × 1,000 ≈ 667ms
+```
+
+多 DP rank 时，当前实现将各 rank 的排队 token 求和，将各 rank 的估计速度求和，再用总工作量除以总速度。这个聚合不精确建模 rank 之间的排队不均衡。
+
+需要注意：
+
+- 所需 rank 的原生负载必须新鲜、完整且容量有效；不满足时，该 worker 不提供这份原生调度负载。
+- 各所需 rank 都要有前一份样本，且 token 与 busy time 计数都严格增加，才能得到这次速度估计；否则排队时间为未知。
+- 没有新 prefill 的连续心跳也可能使速度样本不可用，并非无限沿用上一次有效速度。
+- 它估计的是现有队列的处理时间，不包含本请求的完整新增计算，也不精确建模 batching、decode 干扰、队列次序和上下文长度的影响，不能等同于本请求 TTFT。
+
+源码：[engine_reported_load.rs](src/state/load_monitor/engine_reported_load.rs)。
 
 ## 6. 长短上下文分桶
 
@@ -424,6 +543,50 @@ uncached_tokens = input_tokens - matched_tokens
 ```
 
 这是估计，不是逐 token 精确核算缓存量。
+
+#### 排序、top-K 与最终选一个的先后关系
+
+**先按联合规则排好序，再截取 top-K；不是先取 top-K，再按负载重新排一遍。** prefill 压力只能在 uncached token 数相同时打破平局，不能让命中更差的 worker 直接超过命中更好的 worker。
+
+例如三台 worker 都符合命中门槛，且都有可用的排队时间估计：
+
+| Worker | 本请求 uncached token | 预计 prefill 排队时间 |
+| --- | ---: | ---: |
+| W1 | 1,000 | 2,000ms |
+| W2 | 2,000 | 100ms |
+| W3 | 1,000 | 500ms |
+
+排序结果是 `W3 → W1 → W2`。W3 和 W1 的命中量相同，所以 W3 更优；W2 即使更空闲，也不能仅凭低负载越过 W1。
+
+假设最终 top-K 有 10 个 worker：
+
+```text
+排序：W3 → W1 → W7 → …… → W9
+
+10 个全部通过 admission → A = W3
+只有 W3 被拒绝          → A = W1
+W3、W1 都被拒绝         → A = W7
+```
+
+Admission 不改变顺序。这里不再随机抽样，也不在 top-K 内做一次 P2C。当前实现先检查整批 cache 候选，再取通过者中的第一个。
+
+#### Prefill 压力具体怎么比较
+
+主要依据 LoadStat，按下列字典序比较，越小越优：
+
+```text
+estimated_prefill_queue_ms（被比较的双方都有才比）
+→ num_waiting_uncached_tokens
+→ num_waiting_reqs
+→ num_running_reqs
+→ 本 router 的 in-flight
+```
+
+例如命中相同的 P1 排队 12,000 token、估计速度 24,000 token/s，预计为 500ms；P2 排队 8,000 token、估计速度 8,000 token/s，预计为 1,000ms。此时选 P1，即使它排队 token 更多。若双方无法比较预计时间，就从排队 token 开始比，此时 P2 更优。
+
+这批 cache 候选使用 `CandidateLoads` 统一比较口径：**只要其中一个候选缺少新鲜、完整的原生调度负载，整批就退回按本地 in-flight 排序**，而不是把缺失值当零。若原生负载齐全、只是时间估计缺失，则仍可比较后续的 token 和请求数。
+
+时间、队列工作量与忙碌时间的计算见第 5.5～5.7 节。这一步是选 A 时的同命中量排序，与第 9 节 balanced 最后比较 A/B 的指标不同。
 
 ### 8.3 B 的生成
 
