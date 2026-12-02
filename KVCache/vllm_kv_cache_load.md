@@ -4,7 +4,8 @@
 `OffloadingConnector` 接入 `TieringOffloadingManager` 的调度链路。
 覆盖 lookup、请求推迟与重试、GPU block 分配、connector metadata 构建，
 以及 Executor/Worker 通信、ModelRunner 输入准备和 KV 加载完成后的恢复。
-第16至21节补充最近的 ModelRunner、同步预算及异步加载走读与例子，
+第16至22节补充最近的 ModelRunner、同步预算、异步加载、
+secondary 选择及命中归因与例子，
 同样按上述 commit 的源码核对；导航优先使用函数名，而非固定行号。
 
 本文不将该实现泛化到 LMCache、NIXLConnector 或 simple offloading；
@@ -1349,7 +1350,253 @@ handler 从自己的传输队列头开始检查，未完成就 break，
 第11节的 P2P lookup timeout、FS/Obj lookup 行为与这里的加载 event
 是不同阶段，不能拿 lookup 超时当作 CPU -> GPU load 的超时保证。
 
-## 22. 关键代码索引
+## 22. SSD 加载路径与 prefix-cache hit tokens 归因
+
+### 22.1 SSD 命中后，复用 primary tier 的加载流程
+
+当前 `TieringOffloadingManager + FS tier` 不直接将 SSD 数据加载到 GPU，
+而是分两段：
+
+```text
+SSD 文件 -> CPU primary buffer：promotion
+CPU primary buffer -> GPU KV cache：Worker load
+```
+
+第一段在 lookup 阶段触发：
+
+```text
+GPU / CPU 未命中
+  -> FS lookup 确认 HIT
+  -> TieringOffloadingManager._initiate_promotion()
+      为 CPU primary 分配槽位，标记正在写入
+      积累 promotion 任务
+  -> 返回 HIT_PENDING，请求暂不计算
+  -> on_schedule_end()
+      -> _flush_pending_promotions()
+      -> FileSystemTierManager.submit_load()
+      -> I/O 线程池读取文件，写入 CPU primary buffer
+```
+
+Tiering manager 收集 I/O 结果，将成功写入的 CPU chunks 发布为可读。
+之后请求重试 lookup，复用同一个 primary `HIT` 分支：
+分配 GPU 目标块、pin CPU 源、创建 CPU -> GPU load job。
+默认 async，通过 Worker connector 搬运，完成后回传 `finished_recving`，
+再由 Scheduler 恢复请求计算。
+
+| 阶段 | 请求等待什么 | 完成判断 |
+|---|---|---|
+| SSD -> CPU | 外部前缀变成 CPU 可读数据 | Tiering manager 收集 I/O 结果，后续 lookup 返回 HIT |
+| CPU -> GPU | GPU 目标块中的 KV 就绪 | Worker 检查完成 event，上报 finished_recving |
+
+SSD -> CPU promotion 不经过 GPU ModelRunner。
+`sync_load_budget_bytes` 只控制第二段是否为本步计算同步等待，
+不使第一段 SSD promotion 变成同步路径。
+
+跨 step 示例：
+
+```text
+Step N：B 的前缀只在 SSD，确认命中并发起 SSD -> CPU，B 暂不计算
+Step M：CPU 数据就绪，创建 CPU -> GPU async job，B 仍不计算
+Step K：Worker 上报 GPU load 完成
+后续可接纳 B 时：执行 forward
+```
+
+N、M、K 不要求是连续 step；文件存在性 lookup 本身还可能先经历异步探测等待。
+
+### 22.2 数据当前位置与命中来源分开记录
+
+虽然加载到 GPU 时数据已经位于 CPU，
+本请求触发的 SSD promotion 对应命中仍归因于 `disk`，不是 `host`。
+
+`_initiate_promotion()` 同时记录请求级来源：
+
+```python
+load_sources = self._request_load_sources.setdefault(req_context.req_id, {})
+source = self.secondary_tiers[tier_idx].cache_hit_source
+for promoted_key in primary_write_result.keys_to_store:
+    load_sources[promoted_key] = source
+```
+
+FS tier 的 storage medium 映射为 `CacheHitSource.DISK`。
+统计时 `TieringOffloadingManager.get_load_source()` 优先查该请求的记录：
+
+```python
+load_sources = self._request_load_sources.get(req_context.req_id)
+if load_sources is not None and key in load_sources:
+    return load_sources[key]
+return self.primary_tier.get_load_source(key, req_context)
+```
+
+CPU primary 的默认来源是 `CacheHitSource.HOST`。
+所以同一个 key 对不同请求可以有不同归因：
+
+```text
+请求 B：
+  CPU MISS -> SSD HIT -> promotion -> CPU HIT -> GPU load
+  B/key 已记录来源 disk -> 对应命中 token 归 disk
+
+稍后的请求 C：
+  该数据已在 CPU，C 直接 CPU HIT -> GPU load
+  C/key 没有 promotion 来源记录 -> 对应命中 token 归 host
+```
+
+这不是追溯数据最早来自哪里，也不是给 key 永久贴上 SSD 标签。
+另一个请求复用进行中的 promotion 时，也不能假设自动继承发起者的 `disk`
+归因：当前来源映射按 request ID 维护，不是所有等待者共享的全局来源表。
+
+### 22.3 Token 区间归因，不重复计算每一段搬运
+
+核心 Scheduler 在接纳外部命中、建立加载计划后，通过
+`get_external_cache_hit_sources(request, num_external_tokens)` 获取来源拆分，
+写入 connector prefix-cache stats 的 `hits_by_source`。
+这不是每次 lookup 探测返回 HIT 就立刻增加一遍命中 token，
+也不是等最终 forward 成功后才进行统计。
+
+例如，忽略 block 对齐和特殊 group，假设连续前缀由以下部分组成：
+
+| 复用部分 | token 数 | 来源 |
+|---|---|---|
+| GPU 本地已有 | 200 | device |
+| CPU 原本已有 | 300 | host |
+| 本请求从 SSD 提升 | 400 | disk |
+
+总复用为900 tokens，其中 connector 外部命中为700 tokens。
+SSD 的400 tokens 虽然经过 SSD -> CPU -> GPU 两次传输，
+也只归因一次，不再额外计入 host。
+
+对于多个 KV groups，代码将 `load_key_ranges` 裁剪到实际接纳的外部命中区间，
+按 token 区间合并来源；重叠区间选 `CacheHitSource.outermost()`，
+不会将各 group 覆盖的 token 数直接相加。
+没有加载 key 区间覆盖的 token（如省略的部分滑窗历史）归
+`external_unspecified`，因此不能一概把所有外部命中都归为 CPU 或 SSD。
+
+### 22.4 FS 和 P2P 都命中时，如何选择
+
+`TieringOffloadingManager.lookup()` 先检查 CPU primary：
+如果返回 `HIT` 或 `HIT_PENDING`，直接返回，不再查 secondary。
+否则按配置的 `secondary_tiers` 顺序检查可读、未被请求过滤或显式排除的 tier。
+
+```text
+按配置顺序扫描：
+  HIT   -> 选中该 tier，尝试启动 promotion，立即返回
+  RETRY -> 记录尚未确定，但继续扫描后面的 tier
+  MISS  -> 继续扫描后面的 tier
+```
+
+选择的是本次扫描中第一个返回 `HIT` 的 tier，
+不是比较 FS 和 P2P 的传输延迟、带宽或成本。
+例如配置顺序为 `[fs, p2p]`：
+
+| FS 返回 | P2P 返回 | 本次结果 |
+|---|---|---|
+| HIT | 不再查询 | 选 FS |
+| RETRY，探测尚未确定 | HIT | 选 P2P，不等 FS |
+| MISS | HIT | 选 P2P |
+| RETRY | RETRY | 尚未选定，之后重试 |
+
+如果两者的 HIT 都已可用，排在前面的 FS 优先，实际不会再查询 P2P。
+但 FS 尚未确定、P2P 已命中时，可以先采用 P2P，
+并非必须等优先级高的 tier 给出结论。
+
+选中后 CPU 槽位被标记为正在写入，后续 lookup 看见 primary `HIT_PENDING`
+就返回；即使另一个 tier 随后也确认命中，也不因此切换来源或启动竞争加载。
+若首个 HIT 的 promotion 无法分配 CPU 空间，当前函数直接返回 MISS，
+不会在这次调用中继续尝试后面的 tier。
+
+这是每个 key/chunk 的选择，不是整个请求只能选一种来源。
+
+### 22.5 同一请求混合命中 primary、FS 和 P2P
+
+假设普通 full-attention group 的外部前缀需要四个连续 chunks：
+
+| key | 命中位置 | 首次扫描的处理 |
+|---|---|---|
+| k0 | CPU primary | HIT，已就绪 |
+| k1 | SSD | 发起 SSD -> CPU promotion，返回 HIT_PENDING |
+| k2 | CPU primary | HIT，已就绪 |
+| k3 | P2P | 发起 peer -> CPU promotion，返回 HIT_PENDING |
+
+`_maximal_prefix_lookup()` 遇到 `HIT_PENDING` 不立即停止，
+因此同一轮可以推动 k1 和 k3 的 promotion：
+
+```python
+case LookupResult.HIT | LookupResult.HIT_PENDING:
+    hit_count += 1
+    defer_lookup |= result is LookupResult.HIT_PENDING
+```
+
+遇到 `RETRY` 也继续扫描，以便发起其他 key 的探测；
+遇到 `MISS` 才停止这次连续前缀扫描。最后：
+
+```python
+return hit_count if not defer_lookup else None
+```
+
+上述例子因为有 pending，lookup 暂时返回 `None`。
+这条路径不会先交付 k0，让请求边计算后续 token 边等 k1。
+
+之后重试时，如果这些 key 都已在 CPU 可读：
+
+```text
+k0 -> CPU HIT，来源 host
+k1 -> CPU HIT，本请求保留 disk 来源记录
+k2 -> CPU HIT，来源 host
+k3 -> CPU HIT，本请求保留 p2p 来源记录
+```
+
+此时确定可复用边界，分配 GPU 目标块，
+`prepare_load()` 获取这些 key 对应的 CPU chunk IDs 并 pin，
+构造该请求的 CPU -> GPU load job。
+Worker 统一从 CPU buffer 加载，不需要按原始 FS/P2P 来源分别搬到 GPU；
+来源记录用于命中归因，而不是改变这一步的物理源地址。
+
+CPU -> GPU 默认仍为 async，完成后再恢复请求计算。
+滑窗、Mamba 及混合模型不能简单套用四个连续 full-attention chunks：
+各 group 按窗口/状态规则查找，并求共同可复用边界，详见第4节。
+
+### 22.6 不是所有 key 都必须查完：进入 forward 有两道门槛
+
+第一道是确定可复用范围，并确保准备采用的外部 KV 已在 CPU 可读。
+不要求请求的所有 key 都得到 CPU HIT 或最终 MISS：
+
+```text
+k0 CPU HIT，k1 CPU HIT，k2 确认 MISS
+  -> 可以确定连续命中到 k1，不必继续查 k3、k4
+  -> 未复用的后续部分安排重算
+```
+
+即使 k3 另有缓存，普通 full attention 也不能跳过 k2 的空洞复用它。
+另外，如果此前扫描过的 key 仍有 pending，
+`_maximal_prefix_lookup()` 的 defer 标记仍会使本轮返回 None，
+不能把“遇到 MISS”理解成自动忽略前面的未完成任务。
+
+第二道是本次计算所依赖的 KV 到达 GPU：
+
+```text
+确定可复用范围，相关外部 KV 在 CPU 就绪
+  -> 分配 GPU 块，创建 load job
+  -> 默认 async：只发送传输任务，本请求不进入计算 batch
+  -> GPU load 完成，Scheduler 收到通知
+  -> 正常资源与 token budget 允许时，才进入 forward
+```
+
+所以“lookup 已确定”“CPU HIT”“加载任务已发给 ModelRunner connector”
+都不等于请求已经可以 forward。准确的顺序是：
+先确定哪些前缀复用、哪些重算，再确保计算依赖的 GPU KV 就绪，最后调度计算。
+
+### 22.7 相关代码入口
+
+| 文件 | 入口 |
+|---|---|
+| `vllm/v1/kv_offload/tiering/manager.py` | `_initiate_promotion()`、`_flush_pending_promotions()`、`get_load_source()` |
+| `vllm/v1/kv_offload/tiering/fs/manager.py` | `submit_load()`、`get_finished_jobs()` |
+| `vllm/v1/kv_offload/tiering/base.py` | secondary medium 到 cache hit source 的映射 |
+| `vllm/v1/kv_offload/cpu/manager.py` | primary `get_load_source()` 返回 HOST |
+| `vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py` | `get_external_cache_hit_sources()` |
+| `vllm/v1/core/sched/scheduler.py` | `connector_prefix_cache_stats.record(..., hits_by_source=...)` |
+| `vllm/v1/metrics/cache_hit_source.py` | `CacheHitSource`、`outermost()` |
+
+## 23. 关键代码索引
 
 行号为本文基准 commit 的导航参考，后续修改时应以函数名为准。
 
